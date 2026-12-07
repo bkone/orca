@@ -7,6 +7,7 @@ import type {
 } from '../../../shared/github/projects/project-types'
 import type { GitHubProjectViewError } from '../../../shared/github/projects/project-result-types'
 import { githubProjectHost } from '../../../shared/github/projects/project-identity'
+import { isDefaultGitHubHost } from '../../../shared/github/repositories/repository-identity-key'
 import { driftError, extractGraphqlErrors } from './project-error-classification'
 import { projectGhExecOptions } from './project-host-execution'
 import { runGraphql, type GraphqlVars } from './project-graphql'
@@ -86,7 +87,7 @@ export async function fetchProjectViewsPage(args: {
   const root = ownerQueryRoot(args.ownerType)
   const afterArg = args.after ? `, after: $after` : ''
   const afterVar = args.after ? `$after:String!, ` : ''
-  const buildQuery = (): string => `
+  const buildQuery = (includeVerticalGroupBy = true): string => `
     query(${afterVar}$owner:String!, $num:Int!) {
       ${root}(login:$owner) {
         projectV2(number:$num) {
@@ -100,7 +101,7 @@ export async function fetchProjectViewsPage(args: {
                 nodes { ...FieldConfig }
               }
               groupByFields(first:10) { nodes { ...FieldConfig } }
-              ${verticalGroupBySelection(args.host)}
+              ${includeVerticalGroupBy ? verticalGroupBySelection(args.host) : ''}
               sortByFields(first:10) {
                 nodes { direction field { ...FieldConfig } }
               }
@@ -120,13 +121,28 @@ export async function fetchProjectViewsPage(args: {
     vars,
     projectGhExecOptions(args.host)
   )
-  if (!res.ok && verticalGroupBySelection(args.host) && errorsIndicateVerticalGroupBy(res.raw)) {
-    hostsWithoutVerticalGroupBy.add(githubProjectHost(args.host))
-    res = await runGraphql<Record<string, { projectV2?: RawProjectConfig | null } | null>>(
-      buildQuery(),
+  const missingVerticalGroupBy = !res.ok && errorsIndicateVerticalGroupBy(res.raw)
+  if (
+    !res.ok &&
+    verticalGroupBySelection(args.host) &&
+    (missingVerticalGroupBy ||
+      (!isDefaultGitHubHost(args.host) &&
+        res.error.type === 'unknown' &&
+        /^Something went wrong while executing your query on /.test(res.error.message)))
+  ) {
+    // Some GHES versions fail internally while resolving vertical grouping instead of naming it.
+    const fallback = await runGraphql<Record<string, { projectV2?: RawProjectConfig | null } | null>>(
+      buildQuery(false),
       vars,
       projectGhExecOptions(args.host)
     )
+    if (fallback.ok) {
+      // A project-specific server error does not establish a host-wide schema limitation.
+      if (missingVerticalGroupBy) {
+        hostsWithoutVerticalGroupBy.add(githubProjectHost(args.host))
+      }
+      res = fallback
+    }
   }
   if (!res.ok) {
     return res
